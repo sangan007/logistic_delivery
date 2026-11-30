@@ -1,4 +1,5 @@
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -9,11 +10,17 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from src.ingest_bronze import (
+    add_bronze_metadata,
+    ingest_bronze_local,
+    write_bronze_tables,
+)
 from src.prepare_shipments import (
     DEFAULT_VOLUME_PATH,
     build_quality_report,
     prepare_shipments,
     resolve_raw_data_path,
+    run_pipeline,
     transform_shipments,
     validate_carriers,
     validate_warehouses,
@@ -78,6 +85,56 @@ def test_resolve_raw_data_path_priority(monkeypatch):
     assert resolve_raw_data_path(DATA) == DATA
 
 
+def test_bronze_ingestion_preserves_rows_and_adds_audit_columns():
+    fixed_ts = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
+    datasets = ingest_bronze_local(raw_dir=DATA, ingested_at=fixed_ts)
+
+    assert set(datasets.keys()) == {"shipments_raw", "warehouses_raw", "carriers_raw"}
+    assert len(datasets["shipments_raw"]) == 1100
+    assert len(datasets["warehouses_raw"]) == 600
+    assert len(datasets["carriers_raw"]) == 500
+
+    for name, df in datasets.items():
+        assert "_ingested_at" in df.columns
+        assert "_source_file" in df.columns
+        assert (df["_ingested_at"] == fixed_ts.isoformat()).all(), name
+
+
+def test_write_bronze_tables_targets_unity_catalog():
+    shipments, warehouses, carriers = _sample_frames()
+    datasets = {
+        "shipments_raw": add_bronze_metadata(shipments, "/Volumes/workspace/logistics/raw_data/shipments.csv"),
+        "warehouses_raw": add_bronze_metadata(warehouses, "/Volumes/workspace/logistics/raw_data/warehouses.csv"),
+        "carriers_raw": add_bronze_metadata(carriers, "/Volumes/workspace/logistics/raw_data/carriers.csv"),
+    }
+
+    spark = MagicMock()
+    written_tables = []
+
+    def make_sdf(_pdf):
+        sdf = MagicMock()
+        sdf.write.format.return_value.mode.return_value.option.return_value.saveAsTable.side_effect = (
+            lambda name: written_tables.append(name)
+        )
+        return sdf
+
+    spark.createDataFrame.side_effect = make_sdf
+
+    result = write_bronze_tables(spark, datasets, catalog="workspace", bronze_schema="logistics_bronze")
+
+    spark.sql.assert_called_once_with("CREATE SCHEMA IF NOT EXISTS workspace.logistics_bronze")
+    assert result == {
+        "shipments_raw": "workspace.logistics_bronze.shipments_raw",
+        "warehouses_raw": "workspace.logistics_bronze.warehouses_raw",
+        "carriers_raw": "workspace.logistics_bronze.carriers_raw",
+    }
+    assert written_tables == [
+        "workspace.logistics_bronze.shipments_raw",
+        "workspace.logistics_bronze.warehouses_raw",
+        "workspace.logistics_bronze.carriers_raw",
+    ]
+
+
 def test_prepare_shipments_on_local_csv_data():
     df = prepare_shipments(raw_dir=DATA)
 
@@ -92,10 +149,16 @@ def test_prepare_shipments_on_local_csv_data():
     assert in_transit["delivery_date"].isna().all()
 
 
-def test_transform_shipments_preserves_in_transit_and_derives_columns():
+def test_transform_shipments_strips_bronze_audit_columns_and_derives_silver():
     shipments, warehouses, carriers = _sample_frames()
-    cleaned = transform_shipments(shipments, warehouses, carriers)
+    shipments_bronze = add_bronze_metadata(shipments, "shipments.csv")
+    warehouses_bronze = add_bronze_metadata(warehouses, "warehouses.csv")
+    carriers_bronze = add_bronze_metadata(carriers, "carriers.csv")
 
+    cleaned = transform_shipments(shipments_bronze, warehouses_bronze, carriers_bronze)
+
+    assert "_ingested_at" not in cleaned.columns
+    assert "_source_file" not in cleaned.columns
     assert len(cleaned) == 3
     assert cleaned["delay_days"].tolist() == [0, 3, 0]
     assert cleaned["is_late"].tolist() == [False, True, False]
@@ -150,8 +213,12 @@ def test_transform_shipments_rejects_invalid_foreign_keys():
 
 def test_validate_dimensions_reject_duplicates_and_invalid_values():
     _, warehouses, carriers = _sample_frames()
-    assert len(validate_warehouses(warehouses)) == 2
-    assert len(validate_carriers(carriers)) == 2
+    wh_clean = validate_warehouses(add_bronze_metadata(warehouses, "warehouses.csv"))
+    carrier_clean = validate_carriers(add_bronze_metadata(carriers, "carriers.csv"))
+    assert len(wh_clean) == 2
+    assert len(carrier_clean) == 2
+    assert "_ingested_at" not in wh_clean.columns
+    assert "_ingested_at" not in carrier_clean.columns
 
     dup_wh = warehouses.copy()
     dup_wh.loc[1, "warehouse_id"] = "WH0001"
@@ -199,16 +266,65 @@ def test_write_delta_tables_targets_unity_catalog():
 
     spark.createDataFrame.side_effect = make_sdf
 
-    result = write_delta_tables(spark, cleaned, warehouses, carriers)
+    result = write_delta_tables(spark, cleaned, warehouses, carriers, schema="logistics_silver")
 
-    spark.sql.assert_called_once_with("CREATE SCHEMA IF NOT EXISTS workspace.logistics")
+    spark.sql.assert_called_once_with("CREATE SCHEMA IF NOT EXISTS workspace.logistics_silver")
     assert result == {
-        "shipments_clean": "workspace.logistics.shipments_clean",
-        "warehouses": "workspace.logistics.warehouses",
-        "carriers": "workspace.logistics.carriers",
+        "shipments_clean": "workspace.logistics_silver.shipments_clean",
+        "warehouses": "workspace.logistics_silver.warehouses",
+        "carriers": "workspace.logistics_silver.carriers",
     }
     assert written_tables == [
-        "workspace.logistics.shipments_clean",
-        "workspace.logistics.warehouses",
-        "workspace.logistics.carriers",
+        "workspace.logistics_silver.shipments_clean",
+        "workspace.logistics_silver.warehouses",
+        "workspace.logistics_silver.carriers",
+    ]
+
+
+def test_run_pipeline_from_bronze_tables_with_mock_spark():
+    shipments, warehouses, carriers = _sample_frames()
+    bronze_map = {
+        "workspace.logistics_dev_bronze.shipments_raw": add_bronze_metadata(shipments, "shipments.csv"),
+        "workspace.logistics_dev_bronze.warehouses_raw": add_bronze_metadata(warehouses, "warehouses.csv"),
+        "workspace.logistics_dev_bronze.carriers_raw": add_bronze_metadata(carriers, "carriers.csv"),
+    }
+
+    spark = MagicMock()
+    spark.table.side_effect = lambda name: MagicMock(toPandas=MagicMock(return_value=bronze_map[name]))
+    written_tables = []
+    spark.createDataFrame.side_effect = lambda _pdf: MagicMock(
+        write=MagicMock(
+            format=MagicMock(
+                return_value=MagicMock(
+                    mode=MagicMock(
+                        return_value=MagicMock(
+                            option=MagicMock(
+                                return_value=MagicMock(
+                                    saveAsTable=MagicMock(
+                                        side_effect=lambda name: written_tables.append(name)
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+    shipments_clean, _, _, report = run_pipeline(
+        catalog="workspace",
+        bronze_schema="logistics_dev_bronze",
+        schema="logistics_dev_silver",
+        source_mode="bronze",
+        write_tables=True,
+        spark=spark,
+    )
+
+    assert len(shipments_clean) == 3
+    assert report["on_time_pct"] == 50.0
+    assert written_tables == [
+        "workspace.logistics_dev_silver.shipments_clean",
+        "workspace.logistics_dev_silver.warehouses",
+        "workspace.logistics_dev_silver.carriers",
     ]

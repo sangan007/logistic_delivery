@@ -8,9 +8,15 @@ variables:
   catalog:
     description: Unity Catalog catalog name
     default: workspace
-  schema:
-    description: Unity Catalog schema name
-    default: logistics_dev
+  bronze_schema:
+    description: Unity Catalog Bronze schema name (raw Delta tables)
+    default: logistics_dev_bronze
+  silver_schema:
+    description: Unity Catalog Silver schema name (cleaned star-schema Delta tables)
+    default: logistics_dev_silver
+  gold_schema:
+    description: Unity Catalog Gold schema name (materialized KPI Delta tables)
+    default: logistics_dev_gold
   raw_path:
     description: Unity Catalog Volume path containing raw CSV files
     default: /Volumes/workspace/logistics_dev/raw_data
@@ -25,7 +31,9 @@ targets:
     mode: development
     variables:
       catalog: workspace
-      schema: logistics_dev
+      bronze_schema: logistics_dev_bronze
+      silver_schema: logistics_dev_silver
+      gold_schema: logistics_dev_gold
       raw_path: /Volumes/workspace/logistics_dev/raw_data
 
   prod:
@@ -34,5 +42,7 @@ targets:
       root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
     variables:
       catalog: workspace
-      schema: logistics
+      bronze_schema: logistics_bronze
+      silver_schema: logistics_silver
+      gold_schema: logistics_gold
       raw_path: /Volumes/workspace/logistics/raw_data

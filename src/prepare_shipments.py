@@ -1,9 +1,12 @@
-"""Databricks-native ETL pipeline for Logistics & Delivery Performance Analytics.
+"""Silver layer transformation pipeline for Logistics & Delivery Analytics.
 
-Reads raw CSV inputs (`warehouses.csv`, `shipments.csv`, `carriers.csv`) from a
-configurable Unity Catalog Volume path (or local directory for testing),
-applies pure-pandas validation and cleaning rules, and writes curated Delta
-tables into Unity Catalog (`workspace.logistics`).
+Supports reading either from Unity Catalog Bronze Delta tables
+(`<catalog>.<bronze_schema>.{shipments_raw,warehouses_raw,carriers_raw}`) in
+the Databricks Medallion pipeline or directly from a raw CSV directory/Volume
+for local execution and unit testing.
+
+Applies pure-pandas validation and cleaning rules and writes curated Silver
+star-schema Delta tables (`shipments_clean`, `warehouses`, `carriers`).
 """
 
 from __future__ import annotations
@@ -17,8 +20,10 @@ import pandas as pd
 
 DEFAULT_VOLUME_PATH = "/Volumes/workspace/logistics/raw_data"
 DEFAULT_CATALOG = "workspace"
-DEFAULT_SCHEMA = "logistics"
+DEFAULT_BRONZE_SCHEMA = "logistics_bronze"
+DEFAULT_SILVER_SCHEMA = "logistics_silver"
 
+BRONZE_AUDIT_COLUMNS = ["_ingested_at", "_source_file"]
 REQUIRED_WAREHOUSE_COLUMNS = {"warehouse_id", "warehouse_name", "region", "manager"}
 REQUIRED_CARRIER_COLUMNS = {"carrier", "service_type", "base_cost", "contact_sla_hours"}
 REQUIRED_SHIPMENT_COLUMNS = {
@@ -51,6 +56,10 @@ def _validate_required_columns(df: pd.DataFrame, required: set[str], name: str) 
     missing = required - set(df.columns)
     if missing:
         raise ValueError(f"{name} is missing required columns: {sorted(missing)}")
+
+
+def _strip_bronze_audit_columns(df: pd.DataFrame) -> pd.DataFrame:
+    return df.drop(columns=BRONZE_AUDIT_COLUMNS, errors="ignore")
 
 
 def _read_csv_source(
@@ -102,10 +111,22 @@ def load_raw_data(
     return shipments, warehouses, carriers
 
 
+def load_bronze_tables(
+    spark: Any,
+    catalog: str = DEFAULT_CATALOG,
+    bronze_schema: str = DEFAULT_BRONZE_SCHEMA,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Load raw Bronze Delta tables from Unity Catalog into pandas DataFrames."""
+    shipments = spark.table(f"{catalog}.{bronze_schema}.shipments_raw").toPandas()
+    warehouses = spark.table(f"{catalog}.{bronze_schema}.warehouses_raw").toPandas()
+    carriers = spark.table(f"{catalog}.{bronze_schema}.carriers_raw").toPandas()
+    return shipments, warehouses, carriers
+
+
 def validate_warehouses(warehouses_df: pd.DataFrame) -> pd.DataFrame:
-    """Validate warehouse dimension integrity and return a clean copy."""
+    """Validate warehouse dimension integrity and return a clean Silver copy."""
     _validate_required_columns(warehouses_df, REQUIRED_WAREHOUSE_COLUMNS, "warehouses")
-    df = warehouses_df.copy()
+    df = _strip_bronze_audit_columns(warehouses_df.copy())
     if df.empty:
         raise ValueError("warehouses dataset must not be empty")
     if df["warehouse_id"].isna().any():
@@ -116,9 +137,9 @@ def validate_warehouses(warehouses_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def validate_carriers(carriers_df: pd.DataFrame) -> pd.DataFrame:
-    """Validate carrier dimension integrity and return a clean copy."""
+    """Validate carrier dimension integrity and return a clean Silver copy."""
     _validate_required_columns(carriers_df, REQUIRED_CARRIER_COLUMNS, "carriers")
-    df = carriers_df.copy()
+    df = _strip_bronze_audit_columns(carriers_df.copy())
     if df.empty:
         raise ValueError("carriers dataset must not be empty")
     if df["carrier"].isna().any():
@@ -137,7 +158,7 @@ def transform_shipments(
     warehouses_df: pd.DataFrame,
     carriers_df: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Validate shipments against business rules and derive analytical metrics.
+    """Validate shipments against business rules and derive Silver analytical metrics.
 
     Preserves 'In Transit' records with missing delivery_date values while
     enforcing uniqueness, positive measures, referential integrity, and
@@ -147,7 +168,7 @@ def transform_shipments(
     wh = validate_warehouses(warehouses_df)
     carriers = validate_carriers(carriers_df)
 
-    df = shipments_df.copy()
+    df = _strip_bronze_audit_columns(shipments_df.copy())
     if df.empty:
         raise ValueError("shipments dataset must not be empty")
 
@@ -194,7 +215,7 @@ def build_quality_report(
     warehouses_df: pd.DataFrame,
     carriers_df: pd.DataFrame,
 ) -> dict[str, int | float]:
-    """Compute a summary data quality report for the curated datasets."""
+    """Compute a summary data quality report for the curated Silver datasets."""
     completed = shipments_clean[shipments_clean["status"] != "In Transit"]
     on_time_count = int((~completed["is_late"]).sum()) if len(completed) else 0
     on_time_pct = round(100.0 * on_time_count / len(completed), 2) if len(completed) else 0.0
@@ -214,7 +235,7 @@ def prepare_shipments(
     raw_dir: str | Path | None = None,
     spark: Any | None = None,
 ) -> pd.DataFrame:
-    """Load raw CSVs from the configured path and return cleaned shipments."""
+    """Load raw CSVs from the configured path and return cleaned Silver shipments."""
     shipments_df, warehouses_df, carriers_df = load_raw_data(raw_dir=raw_dir, spark=spark)
     return transform_shipments(shipments_df, warehouses_df, carriers_df)
 
@@ -234,9 +255,9 @@ def write_delta_tables(
     warehouses_df: pd.DataFrame,
     carriers_df: pd.DataFrame,
     catalog: str = DEFAULT_CATALOG,
-    schema: str = DEFAULT_SCHEMA,
+    schema: str = DEFAULT_SILVER_SCHEMA,
 ) -> dict[str, str]:
-    """Write curated datasets to Unity Catalog Delta tables using overwrite mode."""
+    """Write curated Silver datasets to Unity Catalog Delta tables using overwrite mode."""
     spark.sql(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{schema}")
 
     targets = {
@@ -262,17 +283,27 @@ def write_delta_tables(
 def run_pipeline(
     raw_dir: str | Path | None = None,
     catalog: str = DEFAULT_CATALOG,
-    schema: str = DEFAULT_SCHEMA,
+    schema: str = DEFAULT_SILVER_SCHEMA,
+    bronze_schema: str = DEFAULT_BRONZE_SCHEMA,
+    source_mode: str = "csv",
     write_tables: bool = True,
     spark: Any | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, int | float]]:
-    """Execute the end-to-end load, validation, transformation, and Delta write."""
-    if write_tables and spark is None:
+    """Execute Silver validation, transformation, and Delta table write."""
+    if (write_tables or source_mode == "bronze") and spark is None:
         from pyspark.sql import SparkSession
 
-        spark = SparkSession.builder.appName("logistics-prepare-shipments").getOrCreate()
+        spark = SparkSession.builder.appName("logistics-transform-silver").getOrCreate()
 
-    shipments_raw, warehouses_raw, carriers_raw = load_raw_data(raw_dir=raw_dir, spark=spark)
+    if source_mode == "bronze":
+        shipments_raw, warehouses_raw, carriers_raw = load_bronze_tables(
+            spark=spark,
+            catalog=catalog,
+            bronze_schema=bronze_schema,
+        )
+    else:
+        shipments_raw, warehouses_raw, carriers_raw = load_raw_data(raw_dir=raw_dir, spark=spark)
+
     warehouses_clean = validate_warehouses(warehouses_raw)
     carriers_clean = validate_carriers(carriers_raw)
     shipments_clean = transform_shipments(shipments_raw, warehouses_clean, carriers_clean)
@@ -292,18 +323,29 @@ def run_pipeline(
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Prepare logistics data for Databricks Unity Catalog.")
+    parser = argparse.ArgumentParser(description="Transform Bronze/raw logistics data into Silver Delta tables.")
+    parser.add_argument(
+        "--source-mode",
+        choices=["csv", "bronze"],
+        default="csv",
+        help="Read from raw CSV/Volume ('csv') or Unity Catalog Bronze tables ('bronze').",
+    )
     parser.add_argument(
         "--raw-path",
         default=None,
-        help=f"Source directory or UC Volume path (defaults to RAW_DATA_PATH env var or {DEFAULT_VOLUME_PATH}).",
+        help=f"Source CSV directory or UC Volume path (defaults to RAW_DATA_PATH or {DEFAULT_VOLUME_PATH}).",
     )
     parser.add_argument("--catalog", default=os.getenv("DATABRICKS_CATALOG", DEFAULT_CATALOG))
-    parser.add_argument("--schema", default=os.getenv("DATABRICKS_SCHEMA", DEFAULT_SCHEMA))
+    parser.add_argument("--bronze-schema", default=os.getenv("DATABRICKS_BRONZE_SCHEMA", DEFAULT_BRONZE_SCHEMA))
+    parser.add_argument(
+        "--schema",
+        default=os.getenv("DATABRICKS_SILVER_SCHEMA", DEFAULT_SILVER_SCHEMA),
+        help="Target Silver schema name.",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Validate and transform data without writing Unity Catalog Delta tables.",
+        help="Validate and transform data without writing Unity Catalog Silver Delta tables.",
     )
     return parser.parse_args()
 
@@ -314,7 +356,9 @@ if __name__ == "__main__":
         raw_dir=args.raw_path,
         catalog=args.catalog,
         schema=args.schema,
+        bronze_schema=args.bronze_schema,
+        source_mode=args.source_mode,
         write_tables=not args.dry_run,
     )
-    print("Quality Report:", quality_report)
+    print("Silver Quality Report:", quality_report)
     print(shipments_df.groupby("carrier")["is_late"].mean().sort_values())

@@ -5,31 +5,49 @@ resources:
       performance_target: STANDARD
       tags:
         aidevkit_project: ai-dev-kit
+        architecture: medallion
         environment: ${bundle.target}
       environments:
         - environment_key: default
           spec:
             environment_version: "4"
       tasks:
-        - task_key: prepare_shipments
+        - task_key: ingest_bronze
           environment_key: default
           spark_python_task:
-            python_file: ../src/prepare_shipments.py
+            python_file: ../src/ingest_bronze.py
             parameters:
               - "--raw-path"
               - "${var.raw_path}"
               - "--catalog"
               - "${var.catalog}"
-              - "--schema"
-              - "${var.schema}"
+              - "--bronze-schema"
+              - "${var.bronze_schema}"
 
-        - task_key: build_kpi_views
+        - task_key: transform_silver
           depends_on:
-            - task_key: prepare_shipments
+            - task_key: ingest_bronze
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/prepare_shipments.py
+            parameters:
+              - "--source-mode"
+              - "bronze"
+              - "--catalog"
+              - "${var.catalog}"
+              - "--bronze-schema"
+              - "${var.bronze_schema}"
+              - "--schema"
+              - "${var.silver_schema}"
+
+        - task_key: build_gold_kpis
+          depends_on:
+            - task_key: transform_silver
           sql_task:
             warehouse_id: ${var.warehouse_id}
             file:
               path: ../sql/logistics_kpis.sql
             parameters:
               catalog: ${var.catalog}
-              schema: ${var.schema}
+              silver_schema: ${var.silver_schema}
+              gold_schema: ${var.gold_schema}

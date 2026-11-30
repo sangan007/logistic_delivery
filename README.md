@@ -1,25 +1,28 @@
-# Project 2 — Logistics & Delivery Performance Analytics (Databricks)
+# Project 2 — Logistics & Delivery Performance Analytics (Databricks Medallion)
 
 ## Business scenario
-A logistics company wants to understand why deliveries are late and where shipping costs are high. This pipeline ingests shipment, warehouse, and carrier data into Databricks Unity Catalog, enforces data quality checks, materializes Delta Lake tables, and exposes Databricks SQL KPI views across isolated `dev` and `prod` environments using Databricks Asset Bundles (DABs).
+A logistics company wants to understand why deliveries are late and where shipping costs are high. This project implements a full **Bronze → Silver → Gold Medallion Architecture** on Databricks Unity Catalog using Delta Lake tables, Databricks SQL, Databricks Asset Bundles (DABs), and GitHub Actions CI/CD across isolated `dev` and `prod` environments.
 
-## Databricks Architecture & Environments
+## Medallion Architecture & Environments
 ```text
-CSV Files (warehouses.csv, shipments.csv, carriers.csv)
+Raw CSV Landing (Unity Catalog Volume)
+   ├── dev:  /Volumes/workspace/logistics_dev/raw_data/*.csv
+   └── prod: /Volumes/workspace/logistics/raw_data/*.csv
    │
-   ▼
-Unity Catalog Volume:
-   ├── dev:  /Volumes/workspace/logistics_dev/raw_data/
-   └── prod: /Volumes/workspace/logistics/raw_data/
+   ▼  Task 1: src/ingest_bronze.py (Bronze Layer — raw + audit metadata)
+Bronze Delta Tables (<catalog>.<bronze_schema>)
+   ├── shipments_raw   (+ _ingested_at, _source_file)
+   ├── warehouses_raw  (+ _ingested_at, _source_file)
+   └── carriers_raw    (+ _ingested_at, _source_file)
    │
-   ▼  Task 1: src/prepare_shipments.py (Serverless Python + Delta overwrite)
-Unity Catalog Delta Tables:
-   ├── <catalog>.<schema>.shipments_clean   (Fact table)
-   ├── <catalog>.<schema>.warehouses        (Dimension table)
-   └── <catalog>.<schema>.carriers          (Dimension table)
+   ▼  Task 2: src/prepare_shipments.py (Silver Layer — validated star schema)
+Silver Delta Tables (<catalog>.<silver_schema>)
+   ├── shipments_clean (Fact table: delay_days, is_late, cost_per_km)
+   ├── warehouses      (Dimension table)
+   └── carriers        (Dimension table)
    │
-   ▼  Task 2: sql/logistics_kpis.sql (Databricks SQL Warehouse)
-Unity Catalog KPI Views (<catalog>.<schema>.kpi_*):
+   ▼  Task 3: sql/logistics_kpis.sql (Gold Layer — materialized KPI Delta tables)
+Gold Delta Tables (<catalog>.<gold_schema>)
    ├── kpi_executive_summary
    ├── kpi_carrier_scorecard
    ├── kpi_warehouse_performance
@@ -29,22 +32,22 @@ Unity Catalog KPI Views (<catalog>.<schema>.kpi_*):
    └── kpi_monthly_trend
 ```
 
-| Environment | Branch | Bundle Mode | Target Schema | Raw Volume Path |
-|---|---|---|---|---|
-| `dev` (default) | `develop` | `development` | `workspace.logistics_dev` | `/Volumes/workspace/logistics_dev/raw_data` |
-| `prod` | `main` | `production` | `workspace.logistics` | `/Volumes/workspace/logistics/raw_data` |
+| Environment | Branch | Raw Volume | Bronze Schema | Silver Schema | Gold Schema |
+|---|---|---|---|---|---|
+| `dev` (default) | `develop` | `/Volumes/workspace/logistics_dev/raw_data` | `workspace.logistics_dev_bronze` | `workspace.logistics_dev_silver` | `workspace.logistics_dev_gold` |
+| `prod` | `main` | `/Volumes/workspace/logistics/raw_data` | `workspace.logistics_bronze` | `workspace.logistics_silver` | `workspace.logistics_gold` |
 
 ## Unity Catalog Setup
-Run once in a Databricks SQL Editor or notebook to provision both `dev` and `prod` schemas and managed Volumes:
+Run once in Databricks SQL to provision the raw landing Volumes (the Bronze, Silver, and Gold schemas are created idempotently by the pipeline):
 
 ```sql
 CREATE CATALOG IF NOT EXISTS workspace;
 
--- Dev environment
+-- Dev landing volume
 CREATE SCHEMA IF NOT EXISTS workspace.logistics_dev;
 CREATE VOLUME IF NOT EXISTS workspace.logistics_dev.raw_data;
 
--- Prod environment
+-- Prod landing volume
 CREATE SCHEMA IF NOT EXISTS workspace.logistics;
 CREATE VOLUME IF NOT EXISTS workspace.logistics.raw_data;
 ```
@@ -59,7 +62,7 @@ for vol in logistics_dev logistics; do
 done
 ```
 
-## Business & Data Quality Rules
+## Business & Data Quality Rules (Silver Layer)
 - **Shipment grain**: One row per `shipment_id` (unique primary key).
 - **Dimensions**: `warehouse_id` must be unique in `warehouses`; `carrier` must be unique in `carriers` with non-negative `base_cost` and positive `contact_sla_hours`.
 - **Measure checks**: `distance_km > 0`, `weight_kg > 0`, `shipping_cost >= 0`, `promised_days > 0`, and `actual_days >= 0`.
@@ -90,24 +93,25 @@ databricks bundle run logistics_delivery_pipeline -t prod --profile capstone_log
 ## GitHub Actions CI/CD & Required Secrets
 The workflow in [.github/workflows/ci.yml](.github/workflows/ci.yml):
 1. Runs `pytest` on every push and pull request to `main` and `develop`.
-2. On pushes to `develop`, validates, deploys, and runs the **`dev`** DABs target (`workspace.logistics_dev`).
-3. On pushes to `main`, validates, deploys, and runs the **`prod`** DABs target (`workspace.logistics`).
+2. On pushes to `develop`, validates, deploys, and runs the **`dev`** Medallion pipeline (`logistics_dev_bronze` → `logistics_dev_silver` → `logistics_dev_gold`).
+3. On pushes to `main`, validates, deploys, and runs the **`prod`** Medallion pipeline (`logistics_bronze` → `logistics_silver` → `logistics_gold`).
 
-Configure these repository secrets in **GitHub Settings → Secrets and variables → Actions**:
-- `DATABRICKS_HOST`: Workspace URL (e.g. `https://dbc-e8436b8e-0330.cloud.databricks.com`)
-- `DATABRICKS_TOKEN`: Databricks Service Principal token (recommended for CI/CD) or workspace access token
+Required GitHub repository secrets (**Settings → Secrets and variables → Actions**):
+- `DATABRICKS_HOST`: Workspace URL
+- `DATABRICKS_TOKEN`: Databricks Service Principal or workspace access token
 
 ## Local Development & Testing
-Install dependencies and run the local test suite without requiring a live Databricks cluster:
+Install dependencies and run all unit tests locally without requiring a live Databricks cluster:
 
 ```bash
 pip install -r requirements.txt pytest
 pytest -v
 ```
 
-Validate and preview the transformation locally against `data/` without writing Delta tables:
+Preview Bronze ingestion and Silver transformation locally against `data/` without writing Delta tables:
 
 ```bash
+python src/ingest_bronze.py --raw-path data --dry-run
 python src/prepare_shipments.py --raw-path data --dry-run
 ```
 
@@ -117,15 +121,16 @@ capstone_2_logistics_delivery/
 ├── .github/workflows/ci.yml               # CI tests + dev/prod DABs deployment
 ├── databricks.yml                         # Databricks Asset Bundle targets (dev/prod)
 ├── resources/
-│   └── logistics_pipeline.job.yml         # Parameterized serverless multi-task job
+│   └── logistics_pipeline.job.yml         # 3-stage Medallion serverless job
 ├── data/                                  # Local sample/source CSVs (500+ rows each)
 │   ├── carriers.csv
 │   ├── shipments.csv
 │   └── warehouses.csv
 ├── sql/
-│   └── logistics_kpis.sql                 # Parameterized Databricks SQL KPI views
+│   └── logistics_kpis.sql                 # Gold layer materialized KPI Delta tables
 ├── src/
-│   └── prepare_shipments.py               # Validation, cleaning, and Delta writer
+│   ├── ingest_bronze.py                   # Bronze layer CSV ingestion + audit metadata
+│   └── prepare_shipments.py               # Silver layer validation & star-schema writer
 ├── tests/
 │   └── test_sources.py                    # Unit & data-contract tests
 ├── README.md
